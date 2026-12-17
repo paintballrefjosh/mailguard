@@ -54,11 +54,14 @@ function dockerExec(cmd) {
 
 function parseQueue(raw) {
   const items = [];
-  const blocks = raw.split(/\n(?=-|\s*$)/).filter(Boolean);
+  // postqueue -p prints a "-Queue ID-" header directly above the first entry,
+  // separates entries with blank lines and ends with a "-- N Kbytes" footer.
+  const blocks = raw.replace(/^-Queue ID-.*$/m, '').split(/\n\s*\n/).filter(Boolean);
   for (const block of blocks) {
     const lines = block.trim().split('\n');
     if (!lines[0]) continue;
-    const m = lines[0].match(/^([A-F0-9]+)\*?\s+(\d+)\s+(\w{3}\s+\w{3}\s+\d+\s+[\d:]+)\s+(.+)$/);
+    // The queue ID is suffixed "*" when active and "!" when on hold.
+    const m = lines[0].match(/^([A-F0-9]+)[*!]?\s+(\d+)\s+(\w{3}\s+\w{3}\s+\d+\s+[\d:]+)\s+(.+)$/);
     if (!m) continue;
     const [, id, size, date, sender] = m;
     const recipients = [];
