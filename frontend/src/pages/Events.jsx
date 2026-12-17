@@ -108,7 +108,11 @@ function RowMenu({ row, onClose, onBlocked, onUnblocked }) {
   const [openSub, setOpenSub] = useState(null);
 
   useEffect(() => {
-    const handler = e => { if (ref.current && !ref.current.contains(e.target)) onClose(); };
+    const handler = e => {
+      // The Actions button just before the menu does its own toggling.
+      if (ref.current?.previousElementSibling?.contains(e.target)) return;
+      if (ref.current && !ref.current.contains(e.target)) onClose();
+    };
     document.addEventListener('mousedown', handler);
     return () => document.removeEventListener('mousedown', handler);
   }, [onClose]);
@@ -379,6 +383,9 @@ export default function Events() {
   const [newCount,     setNewCount]     = useState(0);
   const [menuRow,      setMenuRow]      = useState(null);
   const [toast,        setToast]        = useState(null);
+  // The menu closes on mousedown, before the row's click fires, so remember
+  // whether it was open when the press started.
+  const dismissingMenu = useRef(false);
   const navigate = useNavigate();
   const limit = 50;
 
@@ -504,7 +511,11 @@ export default function Events() {
                   background: hasAuthFailure(r) ? 'rgba(239,68,68,0.04)' : undefined,
                   borderLeft: hasAuthFailure(r) ? '2px solid rgba(239,68,68,0.35)' : '2px solid transparent',
                 }}
-                onClick={() => { setMenuRow(null); setSelected(r.id); }}>
+                onMouseDownCapture={() => { dismissingMenu.current = menuRow !== null; }}
+                onClick={() => {
+                  if (dismissingMenu.current) { dismissingMenu.current = false; return; }
+                  setSelected(r.id);
+                }}>
 
                 <td className="px-3 py-2 text-gray-400 whitespace-nowrap text-xs">
                   {fmt(r.received_at)}

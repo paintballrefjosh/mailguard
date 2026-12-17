@@ -119,12 +119,12 @@ export default function Reports() {
             {report.topBlocked?.length > 0 && (
               <div className="card">
                 <h2 className="text-sm font-semibold text-gray-300 mb-3">Top Blocked IPs</h2>
-                <ResponsiveContainer width="100%" height={200}>
+                <ResponsiveContainer width="100%" height={Math.max(200, report.topBlocked.length * 28 + 30)}>
                   <BarChart data={report.topBlocked} layout="vertical"
                     margin={{top:0,right:10,bottom:0,left:80}}>
                     <CartesianGrid stroke="#1f2937" horizontal={false}/>
                     <XAxis type="number" tick={{fontSize:10,fill:'#6b7280'}}/>
-                    <YAxis type="category" dataKey="sender_ip"
+                    <YAxis type="category" dataKey="sender_ip" interval={0}
                       tick={{fontSize:10,fill:'#6b7280'}} width={80}/>
                     <Tooltip contentStyle={{background:'#111827',border:'1px solid #374151',borderRadius:8}}/>
                     <Bar dataKey="cnt" fill="#ef4444" radius={[0,3,3,0]} name="Blocks"/>
