@@ -1,5 +1,6 @@
 const net     = require('net');
 const http    = require('http');
+const fs      = require('fs');
 const db      = require('../utils/db');
 const { saveAlert }  = require('./alerts');
 const { sendMail }   = require('./mailer');
@@ -40,10 +41,64 @@ function checkSpamAssassin() {
   });
 }
 
+// An open port is not enough for Amavis: a hung daemon accepts but never greets.
+function checkSmtpGreeting(host, port) {
+  return new Promise((resolve, reject) => {
+    const sock = new net.Socket();
+    sock.setTimeout(10000);
+    sock.connect(port, host);
+    sock.once('data', data => {
+      sock.end('QUIT\r\n');
+      if (data.toString().startsWith('220')) resolve();
+      else reject(new Error('unexpected greeting'));
+    });
+    sock.on('timeout', () => { sock.destroy(); reject(new Error('timeout')); });
+    sock.on('error',   err  => reject(err));
+    sock.on('close',   ()   => reject(new Error('closed without greeting')));
+  });
+}
+
+// Amavis delivers mail unscanned when ClamAV cannot be used, so a reachable
+// ClamAV port proves nothing. Look at what happened to recent messages instead:
+// failing means a scan failed and none has succeeded since.
+const AMAVIS_LOG     = process.env.AMAVIS_LOG || '/app/logs/amavis/amavis.log';
+const AMAVIS_LOG_TAIL = 512 * 1024;
+
+function lastMatchIndex(text, regex) {
+  let last = -1;
+  for (const m of text.matchAll(regex)) last = m.index;
+  return last;
+}
+
+async function checkVirusScanning() {
+  let file;
+  try {
+    file = await fs.promises.open(AMAVIS_LOG, 'r');
+  } catch(e) {
+    if (e.code === 'ENOENT') return; // nothing logged yet
+    throw e;
+  }
+  try {
+    const { size } = await file.stat();
+    const length = Math.min(size, AMAVIS_LOG_TAIL);
+    const { buffer, bytesRead } = await file.read(Buffer.alloc(length), 0, length, size - length);
+    const text = buffer.toString('utf8', 0, bytesRead);
+    const failed    = lastMatchIndex(text, /AV: ALL VIRUS SCANNERS FAILED/g);
+    const succeeded = lastMatchIndex(text, /Passed CLEAN|(?:Passed|Blocked) INFECTED/g);
+    if (failed > succeeded) {
+      throw new Error('Amavis could not virus-scan recent mail (delivered unchecked)');
+    }
+  } finally {
+    await file.close();
+  }
+}
+
 const SERVICES = [
   { key: 'database',     label: 'MariaDB',       check: checkDb },
   { key: 'postfix',      label: 'Postfix SMTP',  check: () => checkTcp('postfix', 25) },
+  { key: 'amavis',       label: 'Amavis',        check: () => checkSmtpGreeting('amavis', 10024) },
   { key: 'clamav',       label: 'ClamAV',        check: () => checkTcp('clamav', 3310) },
+  { key: 'virus_scan',   label: 'Virus Scanning', check: checkVirusScanning },
   { key: 'spamassassin', label: 'SpamAssassin',  check: checkSpamAssassin },
 ];
 

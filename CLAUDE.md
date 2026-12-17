@@ -7,14 +7,17 @@ Self-hosted inbound mail gateway: Postfix → policy service (backend API) → c
 - `backend/` — Express API. `routes/` (one file per `/api/*` area, wired in `server.js`), `services/` (scheduler, geoip, alerts, reports, websocket), `utils/postfix-rules.js` and `utils/compound-rules.js` (render DB rules into files under `postfix/maps-dynamic/`).
 - `frontend/` — React + Vite + Tailwind. Pages in `src/pages/`, mail-log row menu is `RowMenu` in `pages/Events.jsx`.
 - `postfix/` — `main.cf.template` + `entrypoint.sh` render the config at container start; `policy-check.py` (policy daemon) and `log-shipper.py` (ships mail log to the API).
+- `watchdog/` — self-healing service (stdlib Python, Docker API). Tests: `python3 -m unittest discover -s watchdog`.
 - `amavis/`, `milter/` (`mg_milter.py`), `mariadb/init/` (numbered SQL, runs on **first DB init only**), `nginx/`.
 - `postfix/maps/` — static maps; `*.db`/`*.lmdb` are generated and git-ignored. `postfix/maps-dynamic/` is backend-generated and git-ignored.
 
 ## Gotchas (learned the hard way)
 
-- **Source is baked into images** for `backend`, `frontend`, `postfix` and `milter`. After editing their files run `docker compose build <svc> && docker compose up -d <svc>`; a restart will not pick up changes. Amavis bind-mounts its config, so a restart is enough there.
+- **Source is baked into images** for `backend`, `frontend`, `postfix`, `milter` and `watchdog`. After editing their files run `docker compose build <svc> && docker compose up -d <svc>`; a restart will not pick up changes. Amavis bind-mounts its config, so a restart is enough there.
 - **Postfix template/entrypoint** changes need `docker compose build postfix`, not a restart.
-- **After a host reboot** the stack can come up broken because `depends_on` is not honoured on daemon restart. Fix: `docker compose down && docker compose up -d`.
+- **The watchdog restarts anything stopped or unhealthy.** Run `docker compose stop watchdog` before stopping services by hand, then `docker compose up -d`. It exists because daemon restarts ignore `depends_on` and Docker never restarts unhealthy containers. If it cannot recover the stack: `docker compose down && docker compose up -d`.
+- **Keep the `autoheal: "False"` label** on every service. A host-wide autoheal container once left `mariadb` and `clamav` stopped after its restarts failed during a storage hang.
+- **Virus scanning fails open:** if Amavis cannot use ClamAV, mail is delivered `UNCHECKED`. The `virus_scan` health check reports this from the Amavis log.
 - **Compound rules** (multi-condition, e.g. From: domain AND body) are enforced by the `milter` service from the `rules` table (via `compound_rules.json`), not by blocklists or Postfix maps.
 - **A trusted-client `OK`** in `postfix/maps/client_access` (e.g. Google ranges) bypasses *all* later blocklist checks, so the policy service must be ordered before `check_client_access`. The `domain` blocklist type is exact-match only; it does not cover subdomains.
 - **Split-horizon DNS**: the internal zone may lack the public SPF/DMARC TXT records, so Amavis can report `SPF_NONE` for the operator's own domains.

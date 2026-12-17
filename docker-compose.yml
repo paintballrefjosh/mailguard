@@ -1,9 +1,18 @@
 # MailGuard Docker Compose
+
+# Every service opts out of host-wide "autoheal" containers, which restart any
+# unhealthy container on the machine. A restart that fails part-way (for example
+# while storage is hung) leaves the container stopped for good. The watchdog
+# service below handles recovery for this stack instead.
+x-labels: &labels
+  autoheal: "False"
+
 services:
   # ── MariaDB ────────────────────────────────────────────────────────────────
   mariadb:
     build: ./mariadb
     container_name: mailguard-db
+    labels: *labels
     restart: unless-stopped
     environment:
       MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD}
@@ -26,6 +35,7 @@ services:
   backend:
     build: ./backend
     container_name: mailguard-api
+    labels: *labels
     restart: unless-stopped
     depends_on:
       mariadb: { condition: service_healthy }
@@ -40,19 +50,33 @@ services:
       - ./postfix/maps-dynamic:/mailguard/maps-dynamic
       - /var/run/docker.sock:/var/run/docker.sock:ro
     networks: [mailguard]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3001/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
 
   # ── Frontend Dashboard ─────────────────────────────────────────────────────
   frontend:
     build: ./frontend
     container_name: mailguard-ui
+    labels: *labels
     restart: unless-stopped
     depends_on: [backend]
     networks: [mailguard]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
 
   # ── Nginx Reverse Proxy ────────────────────────────────────────────────────
   nginx:
     image: nginx:alpine
     container_name: mailguard-nginx
+    labels: *labels
     restart: unless-stopped
     ports:
       - "8010:80"
@@ -63,12 +87,19 @@ services:
       - ./logs/nginx:/var/log/nginx
     depends_on: [frontend, backend]
     networks: [mailguard]
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "80"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
 
   # ── ClamAV ────────────────────────────────────────────────────────────────
   # Must be healthy before Amavis starts — Amavis connects via TCP on port 3310
   clamav:
     image: clamav/clamav-debian:1.5
     container_name: mailguard-clamav
+    labels: *labels
     restart: unless-stopped
     volumes:
       - ./data/clamav:/var/lib/clamav
@@ -86,6 +117,7 @@ services:
   amavis:
     build: ./amavis
     container_name: mailguard-amavis
+    labels: *labels
     restart: unless-stopped
     depends_on:
       clamav:  { condition: service_healthy }
@@ -101,12 +133,12 @@ services:
       # can mirror body block/hold rules into SpamAssassin (decoded scanning).
       - ./postfix/maps-dynamic:/mailguard/maps-dynamic:ro
     networks: [mailguard]
-    # Healthcheck: nc against port 10024 which Amavis binds directly
-    # (hex 2748 = 10024 — previous config checked 0x2728 which was wrong)
+    # Healthcheck: expect the SMTP greeting, not just an open port — a hung
+    # Amavis still accepts TCP connections but never greets.
     healthcheck:
-      test: ["CMD", "nc", "-z", "127.0.0.1", "10024"]
+      test: ["CMD-SHELL", "printf 'QUIT\\r\\n' | nc -w 8 127.0.0.1 10024 | grep -q '^220'"]
       interval: 15s
-      timeout: 5s
+      timeout: 10s
       retries: 20
       start_period: 90s
 
@@ -118,16 +150,24 @@ services:
   milter:
     build: ./milter
     container_name: mailguard-milter
+    labels: *labels
     restart: unless-stopped
     volumes:
       - ./postfix/maps-dynamic:/mailguard/maps-dynamic:ro
     networks: [mailguard]
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import socket; socket.create_connection(('127.0.0.1', 8894), 5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 10s
 
   # ── Postfix SMTP Proxy ─────────────────────────────────────────────────────
   # Depends on Amavis being healthy before starting — content_filter is active
   postfix:
     build: ./postfix
     container_name: mailguard-postfix
+    labels: *labels
     restart: unless-stopped
     depends_on:
       amavis:  { condition: service_healthy }
@@ -144,16 +184,50 @@ services:
       - ./certs:/certs:ro
     env_file: .env
     networks: [mailguard]
+    healthcheck:
+      test: ["CMD-SHELL", "ss -ltn | grep -q ':25 ' && ss -ltn | grep -q ':10030 ' && pgrep -f log-shipper.py >/dev/null"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 150s
 
   # ── SpamAssassin ──────────────────────────────────────────────────────────
   spamassassin:
     image: instantlinux/spamassassin:latest
     container_name: mailguard-spamassassin
+    labels: *labels
     restart: unless-stopped
     volumes:
       - ./spamassassin/local.cf:/etc/spamassassin/local.cf:ro
       - ./data/spamassassin:/var/lib/spamassassin
     networks: [mailguard]
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/783 && printf 'PING SPAMC/1.5\\r\\n\\r\\n' >&3 && head -n1 <&3 | grep -q PONG"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 120s
+
+  # ── Watchdog (self-healing) ───────────────────────────────────────────────
+  # Starts stopped containers and restarts unhealthy ones, in dependency order,
+  # then flushes the mail queue. Has no network and mounts nothing from the
+  # project directory, so it keeps running if that storage hangs. It needs the
+  # Docker socket, which is root-equivalent access to the host.
+  # Pause it before stopping services by hand: docker compose stop watchdog
+  watchdog:
+    build: ./watchdog
+    container_name: mailguard-watchdog
+    labels: *labels
+    restart: always
+    network_mode: none
+    read_only: true
+    environment:
+      WATCHDOG_INTERVAL: ${WATCHDOG_INTERVAL:-15}
+      WATCHDOG_DOWN_GRACE: ${WATCHDOG_DOWN_GRACE:-60}
+      WATCHDOG_UNHEALTHY_GRACE: ${WATCHDOG_UNHEALTHY_GRACE:-120}
+      WATCHDOG_MAX_BACKOFF: ${WATCHDOG_MAX_BACKOFF:-300}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
 
 networks:
   mailguard:

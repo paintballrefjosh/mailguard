@@ -4,30 +4,30 @@ set -e
 API_URL="${MAILGUARD_API_URL:-http://backend:3001}"
 TOKEN="${MAILGUARD_INTERNAL_TOKEN:-}"
 
-# ── Wait for backend API to be ready ─────────────────────────────────────────
-echo "[mailguard] Waiting for backend API..."
-for i in $(seq 1 30); do
-  STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+# ── Fetch settings from backend API ──────────────────────────────────────────
+# Never start on built-in defaults: if the backend or database is not ready,
+# exit so the container is restarted and tries again.
+fetch_settings() {
+  curl -sf --max-time 10 \
     -H "X-Internal-Token: ${TOKEN}" \
-    "${API_URL}/api/settings?category=greylist" 2>/dev/null)
-  if [ "$STATUS" = "200" ]; then
-    echo "[mailguard] Backend API ready."
+    "${API_URL}/api/settings?category=$1" 2>/dev/null
+}
+
+echo "[mailguard] Fetching settings from backend..."
+SETTINGS_OK=0
+for i in $(seq 1 60); do
+  if GREYLIST_JSON=$(fetch_settings greylist) && RATELIMIT_JSON=$(fetch_settings ratelimit); then
+    SETTINGS_OK=1
     break
   fi
-  echo "[mailguard] Backend not ready (HTTP ${STATUS}), retrying in 2s... (${i}/30)"
+  echo "[mailguard] Backend not ready, retrying in 2s... (${i}/60)"
   sleep 2
 done
 
-# ── Fetch settings from backend API ──────────────────────────────────────────
-echo "[mailguard] Fetching settings from backend..."
-
-GREYLIST_JSON=$(curl -sf \
-  -H "X-Internal-Token: ${TOKEN}" \
-  "${API_URL}/api/settings?category=greylist" 2>/dev/null || echo "[]")
-
-RATELIMIT_JSON=$(curl -sf \
-  -H "X-Internal-Token: ${TOKEN}" \
-  "${API_URL}/api/settings?category=ratelimit" 2>/dev/null || echo "[]")
+if [ "$SETTINGS_OK" -eq 0 ]; then
+  echo "[mailguard] ERROR: could not fetch settings from the backend — exiting to retry."
+  exit 1
+fi
 
 # Write a temporary Python script to parse settings
 cat > /tmp/parse_settings.py << 'EOF'

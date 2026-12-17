@@ -45,13 +45,29 @@ if [ "$CLAM_READY" -eq 0 ]; then
 fi
 
 # ── Fetch settings from API and write dynamic config ─────────────────────────
+# Never start on built-in defaults: that silently ignores the configured spam
+# thresholds and actions. If the backend or database is not ready, exit so the
+# container is restarted and tries again.
+fetch_settings() {
+  curl -sf --max-time 10 \
+    -H "X-Internal-Token: ${TOKEN}" \
+    "${API_URL}/api/settings?category=$1" 2>/dev/null
+}
+
 echo "[amavis] Fetching settings from backend..."
-SETTINGS=$(curl -sf \
-  -H "X-Internal-Token: ${TOKEN}" \
-  "${API_URL}/api/settings?category=spam" 2>/dev/null || echo "[]")
-HEADER_RULES=$(curl -sf \
-  -H "X-Internal-Token: ${TOKEN}" \
-  "${API_URL}/api/settings?category=header_rules" 2>/dev/null || echo "[]")
+SETTINGS_OK=0
+for i in $(seq 1 60); do
+  if SETTINGS=$(fetch_settings spam) && HEADER_RULES=$(fetch_settings header_rules); then
+    SETTINGS_OK=1
+    break
+  fi
+  sleep 2
+done
+
+if [ "$SETTINGS_OK" -eq 0 ]; then
+  echo "[amavis] ERROR: could not fetch settings from the backend — exiting to retry."
+  exit 1
+fi
 
 python3 << PYEOF
 import json, os
